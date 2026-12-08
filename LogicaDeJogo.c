@@ -1,64 +1,10 @@
-#include <stddef.h>
+#include "LogicaDeJogo.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
-#define DECK_SIZE 40
-#define CARDS_PER_PLAYER 3
-#define MAX_PLAYERS 6
-#define PONTOS_PARA_VENCER 12
-
-typedef struct {
-    char name[32];
-    int team;
-    int hand[3];
-} Player;
-
-typedef enum {
-    ACAO_INVALIDA = 0,
-    ACAO_JOGAR_CARTA,
-    ACAO_PEDIR_TRUCO,
-    ACAO_ESCONDER_CARTA,
-    ACAO_CORRER,
-    ACAO_ACEITAR_TRUCO,
-    ACAO_AUMENTAR_TRUCO,
-    ACAO_ACEITAR_MAO_ONZE,
-    ACAO_RECUSAR_MAO_ONZE
-} AcaoJogador;
-
-typedef struct {
-    AcaoJogador acao;
-    int posicaoCarta;
-} ComandoJogador;
-
-typedef struct {
-    Player jogadores[MAX_PLAYERS];
-    size_t quantidadeJogadores;
-    size_t jogadorDaVez;
-    size_t jogadorInicioMao;
-    size_t jogadorInicioProximaMao;
-    int numeroRodada;
-    int vira;
-    int valorAposta;
-    int valorSolicitado;
-    int equipeQuePediu;
-    size_t jogadorQuePediu;
-    int trucoPendente;
-    int pontos[2];
-    int vazasGanhas[2];
-    int vencedorPrimeiraVaza;
-    int equipeVencedoraMao;
-    int maoDeFerro;
-    int maoOnzePendente;
-    int equipeMaoOnze;
-    int partidaEncerrada;
-    int equipeVencedoraPartida;
-    int cartasNaMesa[MAX_PLAYERS];
-    unsigned char cartasEscondidas[MAX_PLAYERS];
-    size_t jogadasNaVaza;
-    int maoEncerrada;
-} EstadoJogo;
-
+#ifndef TRUCO_ENGINE_ONLY
 static int lerInteiro(const char *mensagem, int *valor)
 {
     for (;;) {
@@ -78,6 +24,7 @@ static int lerInteiro(const char *mensagem, int *valor)
         puts("Entrada invalida. Digite um numero.");
     }
 }
+#endif
 
 static int proximoValorAposta(int valorAtual)
 {
@@ -127,7 +74,7 @@ static int compararCartas(int cartaA, int cartaB, int vira)
     return (rankA > rankB) - (rankA < rankB);
 }
 
-static void imprimirCarta(int carta)
+void formatarCarta(int carta, char *buffer, size_t capacidade)
 {
     static const char *ranks[] = {
         "", "4", "5", "6", "7", "Q", "J", "K", "A", "2", "3"
@@ -136,13 +83,27 @@ static void imprimirCarta(int carta)
         "", "ouro", "espadilha", "copas", "paus"
     };
 
-    if (!cartaValida(carta)) {
-        fputs("carta invalida", stdout);
+    if (buffer == NULL || capacidade == 0) {
         return;
     }
 
-    printf("%s de %s", ranks[carta / 10], naipes[carta % 10]);
+    if (!cartaValida(carta)) {
+        snprintf(buffer, capacidade, "carta invalida");
+        return;
+    }
+
+    snprintf(buffer, capacidade, "%s de %s",
+             ranks[carta / 10], naipes[carta % 10]);
 }
+
+#ifndef TRUCO_ENGINE_ONLY
+static void imprimirCarta(int carta)
+{
+    char texto[64];
+    formatarCarta(carta, texto, sizeof texto);
+    fputs(texto, stdout);
+}
+#endif
 
 static void atualizarSituacaoPartida(EstadoJogo *estado)
 {
@@ -277,6 +238,7 @@ int separarTimes(Player jogadores[], size_t quantidadeJogadores)
     return 1;
 }
 
+#ifndef TRUCO_ENGINE_ONLY
 int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
 {
     if (estado == NULL || comando == NULL ||
@@ -437,6 +399,7 @@ int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
 
     return 1;
 }
+#endif
 
 int acaoJogador(EstadoJogo *estado, const ComandoJogador *comando)
 {
@@ -699,6 +662,7 @@ int verificarPartida(EstadoJogo *estado)
     return 1;
 }
 
+#ifndef TRUCO_ENGINE_ONLY
 int main(void)
 {
     const int cartas[DECK_SIZE] = {
@@ -896,3 +860,4 @@ int main(void)
            estado.pontos[0], estado.pontos[1]);
     return EXIT_SUCCESS;
 }
+#endif

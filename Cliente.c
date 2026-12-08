@@ -12,18 +12,17 @@
 #pragma comment(lib, "Ws2_32.lib")
 #endif
 
-#define BUFFER_SIZE 1024
-#define LINE_SIZE 4096
+#define LINE_SIZE 1024
 
 typedef struct {
-    SOCKET socket;
-    volatile LONG connected;
-} ReceiverContext;
+    char data[LINE_SIZE];
+    size_t start;
+    size_t end;
+} LineReader;
 
 static int sendAll(SOCKET socket, const char *data, size_t length)
 {
     size_t sentTotal = 0;
-
     while (sentTotal < length) {
         int sent = send(socket, data + sentTotal,
                         (int)(length - sentTotal), 0);
@@ -32,67 +31,60 @@ static int sendAll(SOCKET socket, const char *data, size_t length)
         }
         sentTotal += (size_t)sent;
     }
-
     return 1;
 }
 
-static DWORD WINAPI receiveMessages(LPVOID parameter)
+static int sendLine(SOCKET socket, const char *line)
 {
-    ReceiverContext *context = (ReceiverContext *)parameter;
-    char buffer[BUFFER_SIZE];
-    char line[LINE_SIZE];
-    size_t lineLength = 0;
+    size_t length = strlen(line);
+    return length < LINE_SIZE - 1 &&
+           sendAll(socket, line, length) &&
+           sendAll(socket, "\n", 1);
+}
 
-    while (InterlockedCompareExchange(&context->connected, 1, 1)) {
-        int received = recv(context->socket, buffer, sizeof buffer, 0);
-        if (received == 0) {
-            puts("\nO servidor encerrou a conexao.");
-            break;
-        }
-        if (received == SOCKET_ERROR) {
-            if (InterlockedCompareExchange(&context->connected, 1, 1)) {
-                printf("\nErro ao receber dados do servidor: %d\n",
-                       WSAGetLastError());
-            }
-            break;
-        }
-
-        for (int i = 0; i < received; i++) {
-            if (buffer[i] == '\n') {
-                if (lineLength > 0 && line[lineLength - 1] == '\r') {
-                    lineLength--;
+static int receiveLine(LineReader *reader, SOCKET socket,
+                       char *line, size_t capacity)
+{
+    for (;;) {
+        for (size_t i = reader->start; i < reader->end; i++) {
+            if (reader->data[i] == '\n') {
+                size_t length = i - reader->start;
+                if (length > 0 && reader->data[i - 1] == '\r') {
+                    length--;
                 }
-                line[lineLength] = '\0';
-                printf("\r[servidor] %s\n> ", line);
-                fflush(stdout);
-                lineLength = 0;
-            } else if (lineLength < sizeof line - 1) {
-                line[lineLength++] = buffer[i];
-            } else {
-                fputs("\nMensagem do servidor excedeu o limite da linha.\n",
-                      stderr);
-                InterlockedExchange(&context->connected, 0);
-                shutdown(context->socket, SD_BOTH);
-                return 0;
+                if (length >= capacity) {
+                    return -1;
+                }
+                memcpy(line, reader->data + reader->start, length);
+                line[length] = '\0';
+                reader->start = i + 1;
+                return 1;
             }
         }
-    }
 
-    if (lineLength > 0) {
-        line[lineLength] = '\0';
-        printf("\r[servidor] %s\n", line);
-        fflush(stdout);
-    }
+        if (reader->start > 0) {
+            size_t remaining = reader->end - reader->start;
+            memmove(reader->data, reader->data + reader->start, remaining);
+            reader->start = 0;
+            reader->end = remaining;
+        }
+        if (reader->end == sizeof reader->data) {
+            return -1;
+        }
 
-    InterlockedExchange(&context->connected, 0);
-    return 0;
+        int received = recv(socket, reader->data + reader->end,
+                            (int)(sizeof reader->data - reader->end), 0);
+        if (received <= 0) {
+            return 0;
+        }
+        reader->end += (size_t)received;
+    }
 }
 
 static SOCKET connectToServer(const char *host, const char *port)
 {
     struct addrinfo hints;
     struct addrinfo *addresses = NULL;
-    struct addrinfo *address;
     SOCKET connectedSocket = INVALID_SOCKET;
 
     ZeroMemory(&hints, sizeof hints);
@@ -106,25 +98,135 @@ static SOCKET connectToServer(const char *host, const char *port)
         return INVALID_SOCKET;
     }
 
-    for (address = addresses; address != NULL; address = address->ai_next) {
+    for (struct addrinfo *address = addresses;
+         address != NULL;
+         address = address->ai_next) {
         SOCKET candidate = socket(address->ai_family,
                                   address->ai_socktype,
                                   address->ai_protocol);
         if (candidate == INVALID_SOCKET) {
             continue;
         }
-
         if (connect(candidate, address->ai_addr,
                     (int)address->ai_addrlen) == 0) {
             connectedSocket = candidate;
             break;
         }
-
         closesocket(candidate);
     }
 
     freeaddrinfo(addresses);
     return connectedSocket;
+}
+
+static int readChoice(const char *prompt, int minimum, int maximum)
+{
+    char input[64];
+    for (;;) {
+        fputs(prompt, stdout);
+        fflush(stdout);
+        if (fgets(input, sizeof input, stdin) == NULL) {
+            return 0;
+        }
+        char *end;
+        long value = strtol(input, &end, 10);
+        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
+            end++;
+        }
+        if (end != input && *end == '\0' &&
+            value >= minimum && value <= maximum) {
+            return (int)value;
+        }
+        puts("Opcao invalida.");
+    }
+}
+
+static int sendCardCommand(SOCKET socket, const char *action)
+{
+    char command[64];
+    int position = readChoice("Posicao da carta (1 a 3): ", 1, 3);
+    if (position == 0) {
+        return 0;
+    }
+    snprintf(command, sizeof command, "%s %d", action, position);
+    return sendLine(socket, command);
+}
+
+static int handleInput(SOCKET socket, const char *prompt)
+{
+    if (strcmp(prompt, "INPUT|ELEVEN") == 0) {
+        puts("\nSua equipe esta com mao de onze:");
+        puts("1: Aceitar jogar.");
+        puts("2: Recusar (o adversario vence a partida).");
+        int choice = readChoice("Escolha: ", 1, 2);
+        if (choice == 0) {
+            return 0;
+        }
+        return sendLine(socket, choice == 1
+            ? "ACEITAR_MAO_ONZE" : "RECUSAR_MAO_ONZE");
+    }
+
+    int canRaise;
+    char extra;
+    if (sscanf(prompt, "INPUT|PENDING|%d%c", &canRaise, &extra) == 1 &&
+        (canRaise == 0 || canRaise == 1)) {
+        puts("\nO adversario pediu truco:");
+        puts("1: Aceitar.");
+        puts("2: Correr.");
+        if (canRaise) {
+            puts("3: Aumentar.");
+        }
+        int choice = readChoice("Escolha: ", 1, canRaise ? 3 : 2);
+        if (choice == 0) {
+            return 0;
+        }
+        if (choice == 1) {
+            return sendLine(socket, "ACEITAR");
+        }
+        if (choice == 2) {
+            return sendLine(socket, "CORRER");
+        }
+        return sendLine(socket, "AUMENTAR");
+    }
+
+    int canTruco;
+    int canHide;
+    if (sscanf(prompt, "INPUT|NORMAL|%d|%d%c",
+               &canTruco, &canHide, &extra) == 2 &&
+        (canTruco == 0 || canTruco == 1) &&
+        (canHide == 0 || canHide == 1)) {
+        puts("\nSua vez:");
+        int nextOption = 2;
+        int trucoOption = 0;
+        int hideOption = 0;
+        puts("1: Jogar uma carta.");
+        if (canTruco) {
+            trucoOption = nextOption;
+            printf("%d: Pedir truco.\n", nextOption++);
+        }
+        if (canHide) {
+            hideOption = nextOption;
+            printf("%d: Esconder uma carta.\n", nextOption++);
+        }
+
+        int maximum = nextOption - 1;
+        int choice = readChoice("Escolha: ", 1, maximum);
+        if (choice == 0) {
+            return 0;
+        }
+        if (choice == 1) {
+            return sendCardCommand(socket, "JOGAR");
+        }
+        if (choice == trucoOption && trucoOption != 0) {
+            return sendLine(socket, "TRUCO");
+        }
+        if (choice == hideOption && hideOption != 0) {
+            return sendCardCommand(socket, "ESCONDER");
+        }
+    }
+
+    fputs("\nO servidor enviou um pedido de entrada invalido.\n", stderr);
+    return 0;
 }
 
 int main(int argc, char *argv[])
@@ -150,67 +252,32 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    ReceiverContext context;
-    context.socket = socket;
-    context.connected = 1;
-
-    HANDLE receiverThread = CreateThread(
-        NULL, 0, receiveMessages, &context, 0, NULL);
-    if (receiverThread == NULL) {
-        fprintf(stderr, "Nao foi possivel iniciar a recepcao de mensagens.\n");
-        shutdown(socket, SD_BOTH);
-        closesocket(socket);
-        WSACleanup();
-        return EXIT_FAILURE;
-    }
-
-    printf("Conectado a %s:%s. Digite mensagens para enviar.\n",
+    printf("Conectado ao servidor %s:%s. Aguardando a partida...\n",
            argv[1], argv[2]);
-    puts("Encerre a entrada com Ctrl+Z e Enter.");
-
-    char input[LINE_SIZE];
-    while (InterlockedCompareExchange(&context.connected, 1, 1)) {
-        fputs("> ", stdout);
-        fflush(stdout);
-
-        if (fgets(input, sizeof input, stdin) == NULL) {
+    LineReader reader = {0};
+    char line[LINE_SIZE];
+    for (;;) {
+        int result = receiveLine(&reader, socket, line, sizeof line);
+        if (result == 0) {
+            puts("\nConexao encerrada pelo servidor.");
+            break;
+        }
+        if (result < 0) {
+            fputs("\nMensagem do servidor excedeu o limite.\n", stderr);
             break;
         }
 
-        size_t length = strlen(input);
-        if (length == 0) {
-            continue;
-        }
-
-        if (input[length - 1] != '\n') {
-            if (!feof(stdin)) {
-                int character;
-                do {
-                    character = getchar();
-                } while (character != '\n' && character != EOF);
-                puts("Entrada muito longa; mensagem descartada.");
-                continue;
-            }
-            if (length == sizeof input - 1) {
-                fputs("Entrada muito longa; mensagem descartada.\n", stderr);
+        if (strncmp(line, "INPUT|", 6) == 0) {
+            if (!handleInput(socket, line)) {
+                shutdown(socket, SD_BOTH);
                 break;
             }
-            input[length++] = '\n';
-        }
-
-        if (!InterlockedCompareExchange(&context.connected, 1, 1)) {
-            break;
-        }
-        if (!sendAll(socket, input, length)) {
-            fprintf(stderr, "Erro ao enviar dados: %d\n", WSAGetLastError());
-            break;
+        } else {
+            puts(line);
         }
     }
 
-    InterlockedExchange(&context.connected, 0);
     shutdown(socket, SD_BOTH);
-    WaitForSingleObject(receiverThread, INFINITE);
-    CloseHandle(receiverThread);
     closesocket(socket);
     WSACleanup();
     return EXIT_SUCCESS;

@@ -4,38 +4,39 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
-#include <process.h>
-#include <stdint.h>
+#include "LogicaDeJogo.h"
+
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "Ws2_32.lib")
 #endif
 
-#define MAX_CLIENTS 6
-#define BUFFER_SIZE 1024
-#define LINE_SIZE 4096
+#define LINE_SIZE 1024
 
-typedef struct ClientInfo ClientInfo;
+typedef struct {
+    char data[LINE_SIZE];
+    size_t start;
+    size_t end;
+} LineReader;
 
-struct ClientInfo {
-    SOCKET socket;
-    LONG id;
-    ClientInfo *next;
+static SOCKET clientes[MAX_PLAYERS];
+static LineReader leitores[MAX_PLAYERS];
+
+static const int baralho[DECK_SIZE] = {
+    11, 12, 13, 14, 21, 22, 23, 24, 31, 32,
+    33, 34, 41, 42, 43, 44, 51, 52, 53, 54,
+    61, 62, 63, 64, 71, 72, 73, 74, 81, 82,
+    83, 84, 91, 92, 93, 94, 101, 102, 103, 104
 };
-
-static ClientInfo *clients = NULL;
-static size_t clientCount = 0;
-static CRITICAL_SECTION clientsLock;
-static CRITICAL_SECTION outputLock;
-static volatile LONG nextClientId = 0;
 
 static int sendAll(SOCKET socket, const char *data, size_t length)
 {
     size_t sentTotal = 0;
-
     while (sentTotal < length) {
         int sent = send(socket, data + sentTotal,
                         (int)(length - sentTotal), 0);
@@ -44,144 +45,514 @@ static int sendAll(SOCKET socket, const char *data, size_t length)
         }
         sentTotal += (size_t)sent;
     }
-
     return 1;
 }
 
-static int sendLine(SOCKET socket, const char *text)
+static int sendLine(SOCKET socket, const char *line)
 {
-    size_t length = strlen(text);
-    if (length >= LINE_SIZE - 1) {
-        return 0;
-    }
-
-    char framedLine[LINE_SIZE];
-    memcpy(framedLine, text, length);
-    framedLine[length] = '\n';
-    return sendAll(socket, framedLine, length + 1);
+    size_t length = strlen(line);
+    return length < LINE_SIZE - 1 &&
+           sendAll(socket, line, length) &&
+           sendAll(socket, "\n", 1);
 }
 
-static void logMessage(const char *message)
+static int sendToPlayer(size_t player, const char *line)
 {
-    EnterCriticalSection(&outputLock);
-    puts(message);
-    LeaveCriticalSection(&outputLock);
+    return sendLine(clientes[player], line);
 }
 
-static void broadcastLine(const char *line, size_t length)
+static int broadcast(const char *line, size_t playerCount)
 {
-    EnterCriticalSection(&clientsLock);
-    for (ClientInfo *client = clients; client != NULL; client = client->next) {
-        if (!sendAll(client->socket, line, length)) {
-            shutdown(client->socket, SD_BOTH);
+    for (size_t i = 0; i < playerCount; i++) {
+        if (!sendToPlayer(i, line)) {
+            fprintf(stderr, "Jogador %zu desconectou ou nao respondeu.\n",
+                    i + 1);
+            return 0;
         }
     }
-    LeaveCriticalSection(&clientsLock);
+    return 1;
 }
 
-static void removeClient(ClientInfo *client)
+static int receiveLine(LineReader *reader, SOCKET socket,
+                       char *line, size_t capacity)
 {
-    int wasConnected = 0;
-
-    EnterCriticalSection(&clientsLock);
-    ClientInfo **current = &clients;
-    while (*current != NULL) {
-        if (*current == client) {
-            *current = client->next;
-            clientCount--;
-            wasConnected = 1;
-            break;
+    for (;;) {
+        for (size_t i = reader->start; i < reader->end; i++) {
+            if (reader->data[i] == '\n') {
+                size_t length = i - reader->start;
+                if (length > 0 && reader->data[i - 1] == '\r') {
+                    length--;
+                }
+                if (length >= capacity) {
+                    return -1;
+                }
+                memcpy(line, reader->data + reader->start, length);
+                line[length] = '\0';
+                reader->start = i + 1;
+                return 1;
+            }
         }
-        current = &(*current)->next;
+
+        if (reader->start > 0) {
+            size_t remaining = reader->end - reader->start;
+            memmove(reader->data, reader->data + reader->start, remaining);
+            reader->start = 0;
+            reader->end = remaining;
+        }
+        if (reader->end == sizeof reader->data) {
+            return -1;
+        }
+
+        int received = recv(socket, reader->data + reader->end,
+                            (int)(sizeof reader->data - reader->end), 0);
+        if (received <= 0) {
+            return 0;
+        }
+        reader->end += (size_t)received;
     }
-    LeaveCriticalSection(&clientsLock);
-
-    if (!wasConnected) {
-        return;
-    }
-
-    shutdown(client->socket, SD_BOTH);
-    closesocket(client->socket);
-
-    char log[128];
-    snprintf(log, sizeof log, "Jogador %ld desconectou.", client->id);
-    logMessage(log);
-
-    char message[128];
-    snprintf(message, sizeof message, "Jogador %ld saiu da sala.", client->id);
-    size_t length = strlen(message);
-    message[length++] = '\n';
-    broadcastLine(message, length);
-    free(client);
 }
 
-static int broadcastPlayerMessage(ClientInfo *client,
-                                  const char *line,
-                                  size_t lineLength)
+static const char *teamName(int team)
+{
+    return team == 0 ? "Branco" : "Preto";
+}
+
+static int formatAndSend(size_t player, const char *format, ...)
 {
     char message[LINE_SIZE];
-    int prefixLength = snprintf(message, sizeof message,
-                                "[Jogador %ld] ", client->id);
-    if (prefixLength < 0 ||
-        (size_t)prefixLength + lineLength + 1 > sizeof message) {
-        sendLine(client->socket, "ERRO: mensagem muito longa.");
-        return 1;
-    }
+    va_list arguments;
+    va_start(arguments, format);
+    int length = vsnprintf(message, sizeof message, format, arguments);
+    va_end(arguments);
+    return length >= 0 && (size_t)length < sizeof message &&
+           sendToPlayer(player, message);
+}
 
-    memcpy(message + prefixLength, line, lineLength);
-    message[prefixLength + lineLength] = '\n';
-    broadcastLine(message, (size_t)prefixLength + lineLength + 1);
+static int formatAndBroadcast(size_t playerCount,
+                              const char *format, ...)
+{
+    char message[LINE_SIZE];
+    va_list arguments;
+    va_start(arguments, format);
+    int length = vsnprintf(message, sizeof message, format, arguments);
+    va_end(arguments);
+    return length >= 0 && (size_t)length < sizeof message &&
+           broadcast(message, playerCount);
+}
+
+static int sendHandToPlayer(const EstadoJogo *estado, size_t recipient,
+                            size_t owner)
+{
+    for (size_t slot = 0; slot < CARDS_PER_PLAYER; slot++) {
+        int card = estado->jogadores[owner].hand[slot];
+        if (card == 0) {
+            continue;
+        }
+
+        if (estado->maoDeFerro) {
+            if (!formatAndSend(recipient, "  Posicao %zu: carta fechada",
+                               slot + 1)) {
+                return 0;
+            }
+        } else {
+            char cardText[64];
+            formatarCarta(card, cardText, sizeof cardText);
+            if (!formatAndSend(recipient, "  Posicao %zu: %s",
+                               slot + 1, cardText)) {
+                return 0;
+            }
+        }
+    }
     return 1;
 }
 
-static unsigned __stdcall handleClient(void *parameter)
+static int sendState(const EstadoJogo *estado, size_t mao)
 {
-    ClientInfo *client = (ClientInfo *)parameter;
-    char buffer[BUFFER_SIZE];
-    char line[LINE_SIZE];
-    size_t lineLength = 0;
-
-    for (;;) {
-        int received = recv(client->socket, buffer, sizeof buffer, 0);
-        if (received == 0) {
-            break;
+    char cardText[64];
+    for (size_t recipient = 0;
+         recipient < estado->quantidadeJogadores;
+         recipient++) {
+        if (!formatAndSend(recipient,
+                           "\n=== Mao %zu | Placar: Branco %d - %d Preto ===",
+                           mao, estado->pontos[0], estado->pontos[1])) {
+            return 0;
         }
-        if (received == SOCKET_ERROR) {
-            break;
+        formatarCarta(estado->vira, cardText, sizeof cardText);
+        if (!formatAndSend(recipient,
+                           "Vira: %s | Vaza %d | Aposta: %d ponto(s)",
+                           cardText, estado->numeroRodada,
+                           estado->valorAposta)) {
+            return 0;
+        }
+        if (!formatAndSend(recipient, "Vez: Jogador %zu (Time %s)",
+                           estado->jogadorDaVez + 1,
+                           teamName(estado->jogadores[
+                               estado->jogadorDaVez].team))) {
+            return 0;
         }
 
-        for (int i = 0; i < received; i++) {
-            if (buffer[i] == '\0') {
-                sendLine(client->socket, "ERRO: mensagens devem ser texto.");
-                removeClient(client);
-                return 0;
-            }
+        if (estado->maoDeFerro &&
+            !sendToPlayer(recipient,
+                          "Mao de ferro: cartas fechadas e sem truco.")) {
+            return 0;
+        }
+        if (estado->maoOnzePendente &&
+            estado->jogadores[recipient].team == estado->equipeMaoOnze &&
+            !sendToPlayer(recipient,
+                          "Mao de onze: sua equipe pode ver as cartas.")) {
+            return 0;
+        }
 
-            if (buffer[i] == '\n') {
-                if (lineLength > 0 && line[lineLength - 1] == '\r') {
-                    lineLength--;
+        if (!sendToPlayer(recipient, "Mesa:")) {
+            return 0;
+        }
+        for (size_t seat = 0;
+             seat < estado->quantidadeJogadores;
+             seat++) {
+            int card = estado->cartasNaMesa[seat];
+            if (card == 0) {
+                if (!formatAndSend(recipient, "  Jogador %zu: --",
+                                   seat + 1)) {
+                    return 0;
                 }
-                broadcastPlayerMessage(client, line, lineLength);
-                lineLength = 0;
-            } else if (lineLength < sizeof line - 1) {
-                line[lineLength++] = buffer[i];
+            } else if (estado->cartasEscondidas[seat]) {
+                if (!formatAndSend(recipient,
+                                   "  Jogador %zu: carta escondida",
+                                   seat + 1)) {
+                    return 0;
+                }
             } else {
-                sendLine(client->socket, "ERRO: mensagem excedeu o limite.");
-                removeClient(client);
+                formatarCarta(card, cardText, sizeof cardText);
+                if (!formatAndSend(recipient, "  Jogador %zu: %s",
+                                   seat + 1, cardText)) {
+                    return 0;
+                }
+            }
+        }
+
+        if (estado->maoOnzePendente &&
+            estado->jogadores[recipient].team == estado->equipeMaoOnze) {
+            for (size_t owner = 0;
+                 owner < estado->quantidadeJogadores;
+                 owner++) {
+                if (estado->jogadores[owner].team != estado->equipeMaoOnze) {
+                    continue;
+                }
+                if (!formatAndSend(recipient, "Cartas do Jogador %zu:",
+                                   owner + 1) ||
+                    !sendHandToPlayer(estado, recipient, owner)) {
+                    return 0;
+                }
+            }
+        } else {
+            if (!sendToPlayer(recipient, "Sua mao:") ||
+                !sendHandToPlayer(estado, recipient, recipient)) {
                 return 0;
             }
         }
     }
 
-    removeClient(client);
+    size_t active = estado->jogadorDaVez;
+    if (estado->maoOnzePendente) {
+        return sendToPlayer(active, "INPUT|ELEVEN");
+    }
+    if (estado->trucoPendente) {
+        return formatAndSend(active, "INPUT|PENDING|%d",
+                             estado->valorSolicitado < 12);
+    }
+
+    int canTruco = !estado->maoDeFerro &&
+                   estado->numeroRodada > 1 &&
+                   estado->valorAposta < 12;
+    int canHide = !estado->maoDeFerro &&
+                  estado->numeroRodada > 1;
+    return formatAndSend(active, "INPUT|NORMAL|%d|%d",
+                         canTruco, canHide);
+}
+
+static int parseCommand(const char *line, ComandoJogador *command)
+{
+    int position;
+    char extra;
+    command->posicaoCarta = 0;
+
+    if (strcmp(line, "TRUCO") == 0) {
+        command->acao = ACAO_PEDIR_TRUCO;
+    } else if (strcmp(line, "ACEITAR") == 0) {
+        command->acao = ACAO_ACEITAR_TRUCO;
+    } else if (strcmp(line, "AUMENTAR") == 0) {
+        command->acao = ACAO_AUMENTAR_TRUCO;
+    } else if (strcmp(line, "CORRER") == 0) {
+        command->acao = ACAO_CORRER;
+    } else if (strcmp(line, "ACEITAR_MAO_ONZE") == 0) {
+        command->acao = ACAO_ACEITAR_MAO_ONZE;
+    } else if (strcmp(line, "RECUSAR_MAO_ONZE") == 0) {
+        command->acao = ACAO_RECUSAR_MAO_ONZE;
+    } else if (sscanf(line, "JOGAR %d%c", &position, &extra) == 1) {
+        command->acao = ACAO_JOGAR_CARTA;
+        command->posicaoCarta = position;
+    } else if (sscanf(line, "ESCONDER %d%c", &position, &extra) == 1) {
+        command->acao = ACAO_ESCONDER_CARTA;
+        command->posicaoCarta = position;
+    } else {
+        command->acao = ACAO_INVALIDA;
+    }
+    return command->acao != ACAO_INVALIDA;
+}
+
+static int requestPlayerAction(EstadoJogo *estado, size_t mao,
+                               ComandoJogador *command)
+{
+    size_t active = estado->jogadorDaVez;
+    char line[LINE_SIZE];
+
+    for (;;) {
+        if (!sendState(estado, mao)) {
+            return 0;
+        }
+        int result = receiveLine(&leitores[active], clientes[active],
+                                line, sizeof line);
+        if (result != 1) {
+            fprintf(stderr, "Conexao perdida com o Jogador %zu.\n",
+                    active + 1);
+            return 0;
+        }
+        if (!parseCommand(line, command) ||
+            !acaoJogador(estado, command)) {
+            if (!sendToPlayer(active,
+                              "Acao invalida para este momento. Tente novamente.")) {
+                return 0;
+            }
+            continue;
+        }
+        return 1;
+    }
+}
+
+static int announceTrick(EstadoJogo *estado, int round,
+                         const int cards[MAX_PLAYERS],
+                         const unsigned char hidden[MAX_PLAYERS],
+                         const int previousWins[2])
+{
+    if (!formatAndBroadcast(estado->quantidadeJogadores,
+                            "\nResultado da vaza %d:", round)) {
+        return 0;
+    }
+    for (size_t i = 0; i < estado->quantidadeJogadores; i++) {
+        char cardText[64];
+        formatarCarta(cards[i], cardText, sizeof cardText);
+        if (hidden[i]) {
+            if (!formatAndBroadcast(estado->quantidadeJogadores,
+                                    "Jogador %zu revelou: %s",
+                                    i + 1, cardText)) {
+                return 0;
+            }
+        } else if (!formatAndBroadcast(estado->quantidadeJogadores,
+                                       "Jogador %zu jogou %s",
+                                       i + 1, cardText)) {
+            return 0;
+        }
+    }
+
+    int wonWhite = estado->vazasGanhas[0] > previousWins[0];
+    int wonBlack = estado->vazasGanhas[1] > previousWins[1];
+    if (wonWhite && wonBlack) {
+        return formatAndBroadcast(estado->quantidadeJogadores,
+                                  "A vaza empatou.");
+    }
+    if (wonWhite || wonBlack) {
+        return formatAndBroadcast(estado->quantidadeJogadores,
+                                  "Time %s venceu a vaza.",
+                                  wonWhite ? "Branco" : "Preto");
+    }
     return 0;
+}
+
+static int playGame(EstadoJogo *estado)
+{
+    size_t mao = 1;
+    int drawn[CARDS_PER_PLAYER * MAX_PLAYERS + 1];
+
+    while (!estado->partidaEncerrada) {
+        if (!sortear(baralho, DECK_SIZE,
+                     (int)estado->quantidadeJogadores, drawn)) {
+            fputs("Nao foi possivel sortear as cartas.\n", stderr);
+            return 0;
+        }
+        for (size_t cardNumber = 0;
+             cardNumber < CARDS_PER_PLAYER;
+             cardNumber++) {
+            for (size_t player = 0;
+                 player < estado->quantidadeJogadores;
+                 player++) {
+                size_t drawnIndex =
+                    1 + cardNumber * estado->quantidadeJogadores + player;
+                estado->jogadores[player].hand[cardNumber] =
+                    drawn[drawnIndex];
+            }
+        }
+        if (!iniciarMao(estado, drawn[0])) {
+            fputs("Nao foi possivel iniciar a mao.\n", stderr);
+            return 0;
+        }
+
+        if (!formatAndBroadcast(estado->quantidadeJogadores,
+                                "\n--- Nova mao %zu; comeca o Jogador %zu ---",
+                                mao, estado->jogadorDaVez + 1)) {
+            return 0;
+        }
+
+        while (!estado->maoEncerrada && !estado->partidaEncerrada) {
+            ComandoJogador command;
+            size_t player = estado->jogadorDaVez;
+            if (!requestPlayerAction(estado, mao, &command)) {
+                return 0;
+            }
+
+            switch (command.acao) {
+                case ACAO_JOGAR_CARTA:
+                case ACAO_ESCONDER_CARTA: {
+                    int card = estado->cartasNaMesa[player];
+                    if (estado->cartasEscondidas[player]) {
+                        if (!formatAndBroadcast(
+                                estado->quantidadeJogadores,
+                                "Jogador %zu jogou uma carta escondida.",
+                                player + 1)) {
+                            return 0;
+                        }
+                    } else {
+                        char cardText[64];
+                        formatarCarta(card, cardText, sizeof cardText);
+                        if (!formatAndBroadcast(
+                                estado->quantidadeJogadores,
+                                "Jogador %zu jogou %s.",
+                                player + 1, cardText)) {
+                            return 0;
+                        }
+                    }
+
+                    if (estado->jogadasNaVaza ==
+                        estado->quantidadeJogadores) {
+                        int cards[MAX_PLAYERS] = {0};
+                        unsigned char hidden[MAX_PLAYERS] = {0};
+                        int previousWins[2] = {
+                            estado->vazasGanhas[0],
+                            estado->vazasGanhas[1]
+                        };
+                        int round = estado->numeroRodada;
+                        for (size_t i = 0;
+                             i < estado->quantidadeJogadores;
+                             i++) {
+                            cards[i] = estado->cartasNaMesa[i];
+                            hidden[i] = estado->cartasEscondidas[i];
+                        }
+
+                        int result = verificarPartida(estado);
+                        if (result == 0 ||
+                            !announceTrick(estado, round, cards,
+                                           hidden, previousWins)) {
+                            fputs("Falha ao resolver a vaza.\n", stderr);
+                            return 0;
+                        }
+                        if (result == 1 &&
+                            !formatAndBroadcast(
+                                estado->quantidadeJogadores,
+                                "Jogador %zu comeca a proxima vaza.",
+                                estado->jogadorDaVez + 1)) {
+                            return 0;
+                        }
+                    }
+                    break;
+                }
+
+                case ACAO_PEDIR_TRUCO:
+                case ACAO_AUMENTAR_TRUCO:
+                    if (!formatAndBroadcast(
+                            estado->quantidadeJogadores,
+                            "Time %s pediu %d ponto(s).",
+                            teamName(estado->equipeQuePediu),
+                            estado->valorSolicitado)) {
+                        return 0;
+                    }
+                    break;
+
+                case ACAO_ACEITAR_TRUCO:
+                    if (!formatAndBroadcast(
+                            estado->quantidadeJogadores,
+                            "Truco aceito. A mao vale %d ponto(s).",
+                            estado->valorAposta)) {
+                        return 0;
+                    }
+                    break;
+
+                case ACAO_CORRER:
+                    if (!formatAndBroadcast(
+                            estado->quantidadeJogadores,
+                            "Time %s correu. Time %s recebe %d ponto(s).",
+                            teamName(estado->jogadores[player].team),
+                            teamName(estado->equipeQuePediu),
+                            estado->valorAposta)) {
+                        return 0;
+                    }
+                    break;
+
+                case ACAO_ACEITAR_MAO_ONZE:
+                    if (!formatAndBroadcast(
+                            estado->quantidadeJogadores,
+                            "Time %s aceitou jogar a mao de onze.",
+                            teamName(estado->equipeMaoOnze))) {
+                        return 0;
+                    }
+                    break;
+
+                case ACAO_RECUSAR_MAO_ONZE:
+                    if (!formatAndBroadcast(
+                            estado->quantidadeJogadores,
+                            "Time %s recusou. Time %s venceu a partida.",
+                            teamName(estado->equipeMaoOnze),
+                            teamName(estado->equipeVencedoraPartida))) {
+                        return 0;
+                    }
+                    break;
+
+                case ACAO_INVALIDA:
+                default:
+                    return 0;
+            }
+        }
+
+        if (estado->equipeVencedoraMao >= 0) {
+            if (!formatAndBroadcast(
+                    estado->quantidadeJogadores,
+                    "Time %s venceu a mao.",
+                    teamName(estado->equipeVencedoraMao))) {
+                return 0;
+            }
+        } else if (!estado->partidaEncerrada &&
+                   !formatAndBroadcast(
+                       estado->quantidadeJogadores,
+                       "A mao terminou empatada; nenhum time pontuou.")) {
+            return 0;
+        }
+        if (!formatAndBroadcast(estado->quantidadeJogadores,
+                                "Placar: Branco %d - %d Preto",
+                                estado->pontos[0], estado->pontos[1])) {
+            return 0;
+        }
+        mao++;
+    }
+
+    return formatAndBroadcast(
+        estado->quantidadeJogadores,
+        "\nPARTIDA ENCERRADA. Time %s venceu. Placar final: Branco %d - %d Preto",
+        teamName(estado->equipeVencedoraPartida),
+        estado->pontos[0], estado->pontos[1]);
 }
 
 static SOCKET createListener(const char *port)
 {
     struct addrinfo hints;
     struct addrinfo *addresses = NULL;
-    struct addrinfo *address;
     SOCKET listener = INVALID_SOCKET;
 
     ZeroMemory(&hints, sizeof hints);
@@ -196,25 +567,24 @@ static SOCKET createListener(const char *port)
         return INVALID_SOCKET;
     }
 
-    for (address = addresses; address != NULL; address = address->ai_next) {
+    for (struct addrinfo *address = addresses;
+         address != NULL;
+         address = address->ai_next) {
         SOCKET candidate = socket(address->ai_family,
                                   address->ai_socktype,
                                   address->ai_protocol);
         if (candidate == INVALID_SOCKET) {
             continue;
         }
-
         BOOL reuseAddress = TRUE;
         setsockopt(candidate, SOL_SOCKET, SO_REUSEADDR,
                    (const char *)&reuseAddress, sizeof reuseAddress);
-
         if (bind(candidate, address->ai_addr,
                  (int)address->ai_addrlen) == 0 &&
             listen(candidate, SOMAXCONN) == 0) {
             listener = candidate;
             break;
         }
-
         closesocket(candidate);
     }
 
@@ -222,10 +592,29 @@ static SOCKET createListener(const char *port)
     return listener;
 }
 
+static int parsePlayerCount(const char *text, int *playerCount)
+{
+    char *end;
+    long value = strtol(text, &end, 10);
+    if (*text == '\0' || *end != '\0' ||
+        (value != 2 && value != 4 && value != 6)) {
+        return 0;
+    }
+    *playerCount = (int)value;
+    return 1;
+}
+
 int main(int argc, char *argv[])
 {
-    if (argc != 2) {
-        fprintf(stderr, "Uso: %s <porta>\n", argv[0]);
+    if (argc != 3) {
+        fprintf(stderr, "Uso: %s <porta> <jogadores: 2, 4 ou 6>\n",
+                argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    int playerCount;
+    if (!parsePlayerCount(argv[2], &playerCount)) {
+        fputs("A quantidade de jogadores deve ser 2, 4 ou 6.\n", stderr);
         return EXIT_FAILURE;
     }
 
@@ -244,82 +633,89 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    InitializeCriticalSection(&clientsLock);
-    InitializeCriticalSection(&outputLock);
-
-    printf("Servidor ouvindo na porta %s. Maximo de %d clientes.\n",
-           argv[1], MAX_CLIENTS);
-    puts("Pressione Ctrl+C para encerrar.");
-
-    for (;;) {
-        struct sockaddr_storage clientAddress;
-        int addressLength = sizeof clientAddress;
-        SOCKET clientSocket = accept(
-            listener, (struct sockaddr *)&clientAddress, &addressLength);
-        if (clientSocket == INVALID_SOCKET) {
+    printf("Aguardando %d jogadores na porta %s.\n",
+           playerCount, argv[1]);
+    for (int i = 0; i < playerCount; i++) {
+        struct sockaddr_storage address;
+        int addressLength = sizeof address;
+        SOCKET client = accept(
+            listener, (struct sockaddr *)&address, &addressLength);
+        if (client == INVALID_SOCKET) {
             fprintf(stderr, "accept falhou: %d\n", WSAGetLastError());
-            continue;
+            for (int j = 0; j < i; j++) {
+                closesocket(clientes[j]);
+            }
+            closesocket(listener);
+            WSACleanup();
+            return EXIT_FAILURE;
         }
 
-        EnterCriticalSection(&clientsLock);
-        int salaCheia = clientCount >= MAX_CLIENTS;
-        LeaveCriticalSection(&clientsLock);
-        if (salaCheia) {
-            sendLine(clientSocket, "Sala cheia; tente novamente mais tarde.");
-            closesocket(clientSocket);
-            continue;
-        }
-
-        ClientInfo *client = (ClientInfo *)malloc(sizeof *client);
-        if (client == NULL) {
-            sendLine(clientSocket, "Servidor sem memoria disponivel.");
-            closesocket(clientSocket);
-            continue;
-        }
-
-        client->socket = clientSocket;
-        client->id = InterlockedIncrement(&nextClientId);
-        LONG clientId = client->id;
         DWORD sendTimeout = 5000;
-        if (setsockopt(clientSocket, SOL_SOCKET, SO_SNDTIMEO,
+        if (setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
                        (const char *)&sendTimeout,
                        sizeof sendTimeout) == SOCKET_ERROR) {
             fprintf(stderr, "Nao foi possivel configurar timeout: %d\n",
                     WSAGetLastError());
-            closesocket(clientSocket);
-            free(client);
-            continue;
+            closesocket(client);
+            for (int j = 0; j < i; j++) {
+                closesocket(clientes[j]);
+            }
+            closesocket(listener);
+            WSACleanup();
+            return EXIT_FAILURE;
         }
-        if (!sendLine(clientSocket, "Conectado ao servidor.")) {
-            closesocket(clientSocket);
-            free(client);
-            continue;
+
+        clientes[i] = client;
+        char message[128];
+        snprintf(message, sizeof message,
+                 "Conectado como Jogador %d, Time %s.",
+                 i + 1, teamName(i % 2));
+        if (!sendToPlayer((size_t)i, message)) {
+            fputs("Nao foi possivel enviar a mensagem de entrada.\n", stderr);
+            for (int j = 0; j <= i; j++) {
+                closesocket(clientes[j]);
+            }
+            closesocket(listener);
+            WSACleanup();
+            return EXIT_FAILURE;
         }
-
-        EnterCriticalSection(&clientsLock);
-        client->next = clients;
-        clients = client;
-        clientCount++;
-        LeaveCriticalSection(&clientsLock);
-
-        char joinedMessage[128];
-        snprintf(joinedMessage, sizeof joinedMessage,
-                 "Jogador %ld entrou na sala.", clientId);
-        size_t joinedLength = strlen(joinedMessage);
-        joinedMessage[joinedLength++] = '\n';
-        broadcastLine(joinedMessage, joinedLength);
-
-        uintptr_t thread = _beginthreadex(
-            NULL, 0, handleClient, client, 0, NULL);
-        if (thread == 0) {
-            logMessage("Nao foi possivel criar a thread do cliente.");
-            removeClient(client);
-            continue;
+        printf("Jogador %d conectado (%d/%d).\n",
+               i + 1, i + 1, playerCount);
+        for (int j = 0; j <= i; j++) {
+            snprintf(message, sizeof message,
+                     "Sala: %d de %d jogadores conectados.",
+                     i + 1, playerCount);
+            if (!sendToPlayer((size_t)j, message)) {
+                fputs("Um jogador desconectou durante a espera.\n", stderr);
+                for (int k = 0; k <= i; k++) {
+                    closesocket(clientes[k]);
+                }
+                closesocket(listener);
+                WSACleanup();
+                return EXIT_FAILURE;
+            }
         }
-        CloseHandle((HANDLE)thread);
-
-        char log[128];
-        snprintf(log, sizeof log, "Jogador %ld conectou.", clientId);
-        logMessage(log);
     }
+    closesocket(listener);
+
+    EstadoJogo estado = {0};
+    estado.quantidadeJogadores = (size_t)playerCount;
+    estado.jogadorInicioProximaMao = 0;
+    if (!separarTimes(estado.jogadores, estado.quantidadeJogadores)) {
+        fputs("Nao foi possivel separar os times.\n", stderr);
+        for (int i = 0; i < playerCount; i++) {
+            closesocket(clientes[i]);
+        }
+        WSACleanup();
+        return EXIT_FAILURE;
+    }
+
+    srand((unsigned)time(NULL));
+    int success = playGame(&estado);
+    for (int i = 0; i < playerCount; i++) {
+        shutdown(clientes[i], SD_BOTH);
+        closesocket(clientes[i]);
+    }
+    WSACleanup();
+    return success ? EXIT_SUCCESS : EXIT_FAILURE;
 }
