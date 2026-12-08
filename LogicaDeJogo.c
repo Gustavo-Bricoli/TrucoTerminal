@@ -1,14 +1,20 @@
 #include "LogicaDeJogo.h"
+#include "conversor_naipe.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
 #ifndef TRUCO_ENGINE_ONLY
-static int lerInteiro(const char *mensagem, int *valor)
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+#ifndef TRUCO_ENGINE_ONLY
+static int lerInteiro(const wchar_t *mensagem, int *valor)
 {
     for (;;) {
-        fputs(mensagem, stdout);
+        wprintf(L"%ls", mensagem);
         if (scanf("%d", valor) == 1) {
             return 1;
         }
@@ -21,7 +27,7 @@ static int lerInteiro(const char *mensagem, int *valor)
         if (caractere == EOF) {
             return 0;
         }
-        puts("Entrada invalida. Digite um numero.");
+        wprintf(L"Entrada invalida. Digite um numero.\n");
     }
 }
 #endif
@@ -74,34 +80,12 @@ static int compararCartas(int cartaA, int cartaB, int vira)
     return (rankA > rankB) - (rankA < rankB);
 }
 
-void formatarCarta(int carta, char *buffer, size_t capacidade)
-{
-    static const char *ranks[] = {
-        "", "4", "5", "6", "7", "Q", "J", "K", "A", "2", "3"
-    };
-    static const char *naipes[] = {
-        "", "ouro", "espadilha", "copas", "paus"
-    };
-
-    if (buffer == NULL || capacidade == 0) {
-        return;
-    }
-
-    if (!cartaValida(carta)) {
-        snprintf(buffer, capacidade, "carta invalida");
-        return;
-    }
-
-    snprintf(buffer, capacidade, "%s de %s",
-             ranks[carta / 10], naipes[carta % 10]);
-}
-
 #ifndef TRUCO_ENGINE_ONLY
 static void imprimirCarta(int carta)
 {
-    char texto[64];
-    formatarCarta(carta, texto, sizeof texto);
-    fputs(texto, stdout);
+    wchar_t texto[5];
+    alocar_carta_traduzida(texto, carta);
+    wprintf(L"%ls", texto);
 }
 #endif
 
@@ -256,26 +240,26 @@ int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
             estado->equipeMaoOnze) {
             return 0;
         }
-        puts("Mao de onze: cartas da equipe:");
+        wprintf(L"Mao de onze: cartas da equipe:\n");
         for (size_t i = 0; i < estado->quantidadeJogadores; i++) {
             if (estado->jogadores[i].team == estado->equipeMaoOnze) {
                 for (size_t j = 0; j < CARDS_PER_PLAYER; j++) {
                     if (estado->jogadores[i].hand[j] != 0) {
-                        printf("Jogador %zu, carta %zu: ",
-                               i + 1, j + 1);
+                        wprintf(L"Jogador %zu, carta %zu: ",
+                                i + 1, j + 1);
                         imprimirCarta(estado->jogadores[i].hand[j]);
-                        putchar('\n');
+                        wprintf(L"\n");
                     }
                 }
             }
         }
 
         int escolha;
-        puts("A equipe quer jogar a mao?");
-        puts("1: Sim.");
-        puts("2: Recusar (a partida termina).");
+        wprintf(L"A equipe quer jogar a mao?\n");
+        wprintf(L"1: Sim.\n");
+        wprintf(L"2: Recusar (a partida termina).\n");
         for (;;) {
-            if (!lerInteiro("Escolha: ", &escolha)) {
+            if (!lerInteiro(L"Escolha: ", &escolha)) {
                 return 0;
             }
             if (escolha == 1) {
@@ -286,7 +270,7 @@ int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
                 comando->acao = ACAO_RECUSAR_MAO_ONZE;
                 return 1;
             }
-            puts("Opcao invalida.");
+            wprintf(L"Opcao invalida.\n");
         }
     }
 
@@ -297,24 +281,24 @@ int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
         return 0;
     }
 
-    printf("Vez do jogador %zu.\n", estado->jogadorDaVez + 1);
+    wprintf(L"Vez do jogador %zu.\n", estado->jogadorDaVez + 1);
     if (estado->maoDeFerro) {
-        puts("Mao de ferro: escolha sem ver as cartas.");
+        wprintf(L"Mao de ferro: escolha sem ver as cartas.\n");
     }
 
     if (estado->trucoPendente) {
         int podeAumentar = proximoValorAposta(estado->valorSolicitado) != 0;
         int escolha;
 
-        puts("O que quer fazer?");
-        puts("1: Aceitar o truco.");
-        puts("2: Correr.");
+        wprintf(L"O que quer fazer?\n");
+        wprintf(L"1: Aceitar o truco.\n");
+        wprintf(L"2: Correr.\n");
         if (podeAumentar) {
-            puts("3: Aumentar a aposta.");
+            wprintf(L"3: Aumentar a aposta.\n");
         }
 
         for (;;) {
-            if (!lerInteiro("Escolha: ", &escolha)) {
+            if (!lerInteiro(L"Escolha: ", &escolha)) {
                 return 0;
             }
             if (escolha == 1) {
@@ -329,7 +313,7 @@ int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
                 comando->acao = ACAO_AUMENTAR_TRUCO;
                 break;
             }
-            puts("Opcao invalida.");
+            wprintf(L"Opcao invalida.\n");
         }
     } else {
         int podePedir = !estado->maoDeFerro &&
@@ -337,17 +321,17 @@ int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
                         proximoValorAposta(estado->valorAposta) != 0;
         int escolha;
 
-        puts("O que quer fazer?");
-        puts("1: Jogar uma carta.");
+        wprintf(L"O que quer fazer?\n");
+        wprintf(L"1: Jogar uma carta.\n");
         if (podePedir) {
-            puts("2: Pedir truco.");
+            wprintf(L"2: Pedir truco.\n");
         }
         if (!estado->maoDeFerro && estado->numeroRodada > 1) {
-            puts("3: Esconder uma carta.");
+            wprintf(L"3: Esconder uma carta.\n");
         }
 
         for (;;) {
-            if (!lerInteiro("Escolha: ", &escolha)) {
+            if (!lerInteiro(L"Escolha: ", &escolha)) {
                 return 0;
             }
             if (escolha == 1) {
@@ -364,7 +348,7 @@ int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
                 comando->acao = ACAO_ESCONDER_CARTA;
                 break;
             }
-            puts("Opcao invalida.");
+            wprintf(L"Opcao invalida.\n");
         }
     }
 
@@ -374,18 +358,18 @@ int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
         for (size_t i = 0; i < CARDS_PER_PLAYER; i++) {
             if (estado->jogadores[jogador].hand[i] != 0) {
                 if (estado->maoDeFerro) {
-                    printf("%zu: carta fechada\n", i + 1);
+                    wprintf(L"%zu: carta fechada\n", i + 1);
                 } else {
-                    printf("%zu: ", i + 1);
+                    wprintf(L"%zu: ", i + 1);
                     imprimirCarta(estado->jogadores[jogador].hand[i]);
-                    putchar('\n');
+                    wprintf(L"\n");
                 }
             }
         }
 
         for (;;) {
             int posicao;
-            if (!lerInteiro("Qual carta? Digite a posicao: ", &posicao)) {
+            if (!lerInteiro(L"Qual carta? Digite a posicao: ", &posicao)) {
                 return 0;
             }
             if (posicao >= 1 && posicao <= CARDS_PER_PLAYER &&
@@ -393,7 +377,7 @@ int escolhaJogador(const EstadoJogo *estado, ComandoJogador *comando)
                 comando->posicaoCarta = posicao;
                 break;
             }
-            puts("Posicao invalida ou carta ja jogada.");
+            wprintf(L"Posicao invalida ou carta ja jogada.\n");
         }
     }
 
@@ -665,6 +649,9 @@ int verificarPartida(EstadoJogo *estado)
 #ifndef TRUCO_ENGINE_ONLY
 int main(void)
 {
+    _setmode(_fileno(stdout), _O_U16TEXT);
+    _setmode(_fileno(stderr), _O_U16TEXT);
+
     const int cartas[DECK_SIZE] = {
         11, 12, 13, 14, 21, 22, 23, 24, 31, 32,
         33, 34, 41, 42, 43, 44, 51, 52, 53, 54,
@@ -676,14 +663,14 @@ int main(void)
     int quantidadeJogadores;
 
     do {
-        if (!lerInteiro("Numero de jogadores (2, 4 ou 6): ",
+        if (!lerInteiro(L"Numero de jogadores (2, 4 ou 6): ",
                         &quantidadeJogadores)) {
             return EXIT_FAILURE;
         }
         if (quantidadeJogadores != 2 &&
             quantidadeJogadores != 4 &&
             quantidadeJogadores != 6) {
-            puts("Escolha 2, 4 ou 6 jogadores.");
+            wprintf(L"Escolha 2, 4 ou 6 jogadores.\n");
         }
     } while (quantidadeJogadores != 2 &&
              quantidadeJogadores != 4 &&
@@ -692,7 +679,7 @@ int main(void)
     estado.quantidadeJogadores = (size_t)quantidadeJogadores;
     estado.jogadorInicioProximaMao = 0;
     if (!separarTimes(estado.jogadores, estado.quantidadeJogadores)) {
-        fputs("Nao foi possivel separar os times.\n", stderr);
+        fwprintf(stderr, L"Nao foi possivel separar os times.\n");
         return EXIT_FAILURE;
     }
 
@@ -701,7 +688,7 @@ int main(void)
     while (!estado.partidaEncerrada) {
         if (!sortear(cartas, DECK_SIZE, quantidadeJogadores,
                      cartasSorteadas)) {
-            fputs("Nao foi possivel sortear as cartas.\n", stderr);
+            fwprintf(stderr, L"Nao foi possivel sortear as cartas.\n");
             return EXIT_FAILURE;
         }
 
@@ -717,30 +704,30 @@ int main(void)
         }
 
         if (!iniciarMao(&estado, cartasSorteadas[0])) {
-            fputs("Nao foi possivel iniciar a mao.\n", stderr);
+            fwprintf(stderr, L"Nao foi possivel iniciar a mao.\n");
             return EXIT_FAILURE;
         }
 
-        printf("\nMao %zu | Placar: Branco %d - %d Preto\n",
-               numeroMao, estado.pontos[0], estado.pontos[1]);
-        printf("Vira: ");
+        wprintf(L"\nMao %zu | Placar: Branco %d - %d Preto\n",
+                numeroMao, estado.pontos[0], estado.pontos[1]);
+        wprintf(L"Vira: ");
         imprimirCarta(estado.vira);
-        putchar('\n');
+        wprintf(L"\n");
         if (estado.maoDeFerro) {
-            puts("Mao de ferro: cartas fechadas, sem truco, valendo 1 ponto.");
+            wprintf(L"Mao de ferro: cartas fechadas, sem truco, valendo 1 ponto.\n");
         }
 
         while (!estado.maoEncerrada && !estado.partidaEncerrada) {
             ComandoJogador comando;
             if (!escolhaJogador(&estado, &comando)) {
-                fputs("Nao foi possivel obter a acao do jogador.\n", stderr);
+                fwprintf(stderr, L"Nao foi possivel obter a acao do jogador.\n");
                 return EXIT_FAILURE;
             }
 
             size_t jogadorAtuando = estado.jogadorDaVez;
             int equipeAtuando = estado.jogadores[jogadorAtuando].team;
             if (!acaoJogador(&estado, &comando)) {
-                fputs("A acao escolhida nao e valida neste estado.\n", stderr);
+                fwprintf(stderr, L"A acao escolhida nao e valida neste estado.\n");
                 return EXIT_FAILURE;
             }
 
@@ -749,12 +736,12 @@ int main(void)
                 case ACAO_ESCONDER_CARTA: {
                     int carta = estado.cartasNaMesa[jogadorAtuando];
                     if (estado.cartasEscondidas[jogadorAtuando]) {
-                        printf("Jogador %zu jogou uma carta escondida.\n",
-                               jogadorAtuando + 1);
+                        wprintf(L"Jogador %zu jogou uma carta escondida.\n",
+                                jogadorAtuando + 1);
                     } else {
-                        printf("Jogador %zu jogou ", jogadorAtuando + 1);
+                        wprintf(L"Jogador %zu jogou ", jogadorAtuando + 1);
                         imprimirCarta(carta);
-                        putchar('\n');
+                        wprintf(L"\n");
                     }
 
                     if (estado.jogadasNaVaza ==
@@ -763,40 +750,38 @@ int main(void)
                         int equipeVencedoraVaza =
                             vencedorVaza(&estado, &jogadorVencedor);
                         if (equipeVencedoraVaza == -2) {
-                            fputs("Nao foi possivel comparar as cartas.\n",
-                                  stderr);
+                            fwprintf(stderr, L"Nao foi possivel comparar as cartas.\n");
                             return EXIT_FAILURE;
                         }
 
-                        printf("Resultado da vaza %d: ",
-                               estado.numeroRodada);
+                        wprintf(L"Resultado da vaza %d: ",
+                                estado.numeroRodada);
                         if (equipeVencedoraVaza == -1) {
-                            puts("empate.");
+                            wprintf(L"empate.\n");
                         } else {
-                            printf("Equipe %s venceu.\n",
-                                   equipeVencedoraVaza == 0
-                                       ? "Branco" : "Preto");
+                            wprintf(L"Equipe %hs venceu.\n",
+                                    equipeVencedoraVaza == 0
+                                        ? "Branco" : "Preto");
                         }
                         for (size_t i = 0;
                              i < estado.quantidadeJogadores;
                              i++) {
                             if (estado.cartasEscondidas[i]) {
-                                printf("A carta escondida do jogador %zu era ",
-                                       i + 1);
+                                wprintf(L"A carta escondida do jogador %zu era ",
+                                        i + 1);
                                 imprimirCarta(estado.cartasNaMesa[i]);
-                                putchar('\n');
+                                wprintf(L"\n");
                             }
                         }
 
                         int resultado = verificarPartida(&estado);
                         if (resultado == 0) {
-                            fputs("Nao foi possivel verificar a partida.\n",
-                                  stderr);
+                            fwprintf(stderr, L"Nao foi possivel verificar a partida.\n");
                             return EXIT_FAILURE;
                         }
                         if (resultado == 1) {
-                            printf("Jogador %zu comeca a proxima vaza.\n",
-                                   estado.jogadorDaVez + 1);
+                            wprintf(L"Jogador %zu comeca a proxima vaza.\n",
+                                    estado.jogadorDaVez + 1);
                         }
                     }
                     break;
@@ -804,36 +789,36 @@ int main(void)
 
                 case ACAO_PEDIR_TRUCO:
                 case ACAO_AUMENTAR_TRUCO:
-                    printf("Equipe %s pediu %d pontos.\n",
-                           equipeAtuando == 0 ? "Branco" : "Preto",
-                           estado.valorSolicitado);
+                    wprintf(L"Equipe %hs pediu %d pontos.\n",
+                            equipeAtuando == 0 ? "Branco" : "Preto",
+                            estado.valorSolicitado);
                     break;
 
                 case ACAO_ACEITAR_TRUCO:
-                    printf("Truco aceito. A mao vale %d pontos.\n",
-                           estado.valorAposta);
+                    wprintf(L"Truco aceito. A mao vale %d pontos.\n",
+                            estado.valorAposta);
                     break;
 
                 case ACAO_CORRER:
-                    printf("Equipe %s correu. Equipe %s recebe %d ponto(s).\n",
-                           equipeAtuando == 0 ? "Branco" : "Preto",
-                           estado.equipeQuePediu == 0 ? "Branco" : "Preto",
-                           estado.valorAposta);
+                    wprintf(L"Equipe %hs correu. Equipe %hs recebe %d ponto(s).\n",
+                            equipeAtuando == 0 ? "Branco" : "Preto",
+                            estado.equipeQuePediu == 0 ? "Branco" : "Preto",
+                            estado.valorAposta);
                     break;
 
                 case ACAO_ACEITAR_MAO_ONZE:
-                    puts("A equipe decidiu jogar a mao de onze.");
+                    wprintf(L"A equipe decidiu jogar a mao de onze.\n");
                     break;
 
                 case ACAO_RECUSAR_MAO_ONZE:
-                    printf("A equipe recusou. Equipe %s vence a partida.\n",
-                           estado.equipeVencedoraPartida == 0
-                               ? "Branco" : "Preto");
+                    wprintf(L"A equipe recusou. Equipe %hs vence a partida.\n",
+                            estado.equipeVencedoraPartida == 0
+                                ? "Branco" : "Preto");
                     break;
 
                 case ACAO_INVALIDA:
                 default:
-                    fputs("Acao inesperada.\n", stderr);
+                    fwprintf(stderr, L"Acao inesperada.\n");
                     return EXIT_FAILURE;
             }
         }
@@ -842,22 +827,22 @@ int main(void)
             (!estado.partidaEncerrada ||
              estado.equipeVencedoraMao >= 0)) {
             if (estado.equipeVencedoraMao >= 0) {
-                printf("Equipe %s venceu a mao.\n",
-                       estado.equipeVencedoraMao == 0
-                           ? "Branco" : "Preto");
+                wprintf(L"Equipe %hs venceu a mao.\n",
+                        estado.equipeVencedoraMao == 0
+                            ? "Branco" : "Preto");
             } else {
-                puts("A mao terminou empatada; nenhum time pontuou.");
+                wprintf(L"A mao terminou empatada; nenhum time pontuou.\n");
             }
-            printf("Placar: Branco %d - %d Preto\n",
-                   estado.pontos[0], estado.pontos[1]);
+            wprintf(L"Placar: Branco %d - %d Preto\n",
+                    estado.pontos[0], estado.pontos[1]);
         }
         numeroMao++;
     }
 
-    printf("\nPartida encerrada. Vencedor: Equipe %s.\n",
-           estado.equipeVencedoraPartida == 0 ? "Branco" : "Preto");
-    printf("Placar final: Branco %d - %d Preto\n",
-           estado.pontos[0], estado.pontos[1]);
+    wprintf(L"\nPartida encerrada. Vencedor: Equipe %hs.\n",
+            estado.equipeVencedoraPartida == 0 ? "Branco" : "Preto");
+    wprintf(L"Placar final: Branco %d - %d Preto\n",
+            estado.pontos[0], estado.pontos[1]);
     return EXIT_SUCCESS;
 }
 #endif

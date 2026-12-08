@@ -66,6 +66,5 @@ int separarTimes(Player jogadores[], size_t quantidadeJogadores);
 int iniciarMao(EstadoJogo *estado, int vira);
 int acaoJogador(EstadoJogo *estado, const ComandoJogador *comando);
 int verificarPartida(EstadoJogo *estado);
-void formatarCarta(int carta, char *buffer, size_t capacidade);
 
 #endif
